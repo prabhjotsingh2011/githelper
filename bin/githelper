@@ -1,0 +1,201 @@
+#!/bin/bash
+set -e  # Exit on any error
+
+# ===================== ENVIRONMENT VARIABLES =====================
+# User must export these in their shell
+# export GIT_USERNAME="your_github_username"
+# export GIT_PASSWORD="your_personal_access_token"
+# export MAIN_DEV_BRANCH="Dev"
+
+MAIN_DEV_BRANCH="${MAIN_DEV_BRANCH:-Dev}"  # default branch
+
+CONFIG_VARS=("GIT_USERNAME" "GIT_PASSWORD" "MAIN_DEV_BRANCH")
+
+# ===================== FUNCTIONS =====================
+
+show_help() {
+    echo "GitHelper - CLI Git Automation Tool"
+    echo
+    echo "Usage:"
+    echo "  githelper                  Run workflows interactively"
+    echo "  githelper --help           Show this help message"
+    echo "  githelper config set-username <username>"
+    echo "  githelper config set-token <token>"
+    echo "  githelper config set-main-branch <branch>"
+    echo
+    echo "Workflows:"
+    echo "1) Normal add/commit/push"
+    echo "2) Merge current branch into MAIN_DEV_BRANCH (autocomplete, conflict handling, returns to feature branch)"
+    echo
+    exit 0
+}
+
+update_env() {
+    VAR_NAME="$1"
+    VAR_VALUE="$2"
+    if [[ -z "$VAR_VALUE" ]]; then
+        echo "Please provide a value for $VAR_NAME"
+        exit 1
+    fi
+
+    # Detect shell config file
+    SHELL_RC=""
+    if [ -n "$ZSH_VERSION" ]; then
+        SHELL_RC="$HOME/.zshrc"
+    elif [ -n "$BASH_VERSION" ]; then
+        SHELL_RC="$HOME/.bashrc"
+    else
+        SHELL_RC="$HOME/.profile"
+    fi
+
+    # Remove existing line if exists
+    sed -i "/export $VAR_NAME=/d" "$SHELL_RC"
+
+    # Append new export line
+    echo "export $VAR_NAME=\"$VAR_VALUE\"" >> "$SHELL_RC"
+
+    # Export for current session
+    export $VAR_NAME="$VAR_VALUE"
+
+    echo "Environment variable $VAR_NAME set to '$VAR_VALUE' and saved in $SHELL_RC"
+    echo "Restart your terminal or run 'source $SHELL_RC' to apply changes."
+    exit 0
+}
+
+
+# ===================== SUDO HANDLING =====================
+# Only ask once per session
+need_sudo() {
+    if [ -z "$SUDO_PASSWORD" ]; then
+        if [ ! -w "$(git rev-parse --show-toplevel)" ]; then
+            SUDO_PREFIX="sudo -S"
+            read -s -p "Enter sudo password: " SUDO_PASSWORD
+            echo
+        else
+            SUDO_PREFIX=""
+        fi
+    fi
+}
+
+# ===================== GIT FUNCTIONS =====================
+git_add() {
+    FILES="$1"
+    if [[ "$FILES" == "all" || "$FILES" == "." ]]; then
+        echo "$SUDO_PASSWORD" | $SUDO_PREFIX git add . || { echo "Git add failed"; exit 1; }
+    else
+        FILE_LIST=$(echo $FILES | tr ',' ' ')
+        echo "$SUDO_PASSWORD" | $SUDO_PREFIX git add $FILE_LIST || { echo "Git add failed"; exit 1; }
+    fi
+}
+
+git_commit() {
+    MESSAGE="$1"
+    echo "$SUDO_PASSWORD" | $SUDO_PREFIX git commit -m "$MESSAGE" || { echo "Git commit failed"; exit 1; }
+}
+
+git_push() {
+    BRANCH=$(git rev-parse --abbrev-ref HEAD)
+    URL=$(git config --get remote.origin.url)
+    if [[ "$URL" =~ ^https:// ]]; then
+        URL_NO_PROTOCOL=${URL#https://}
+        FULL_URL="https://$GIT_USERNAME:$GIT_PASSWORD@$URL_NO_PROTOCOL"
+        echo "$SUDO_PASSWORD" | $SUDO_PREFIX git push "$FULL_URL" "$BRANCH" || { echo "Git push failed"; exit 1; }
+    else
+        echo "$SUDO_PASSWORD" | $SUDO_PREFIX git push origin "$BRANCH" || { echo "Git push failed"; exit 1; }
+    fi
+}
+
+merge_to_main_dev() {
+    FEATURE_BRANCH=$(git rev-parse --abbrev-ref HEAD)
+    echo "Fetching latest changes from origin..."
+    git fetch origin || { echo "Git fetch failed"; exit 1; }
+
+    echo "Switching to $MAIN_DEV_BRANCH..."
+    echo "$SUDO_PASSWORD" | $SUDO_PREFIX git checkout "$MAIN_DEV_BRANCH" || { echo "Checkout failed"; exit 1; }
+
+    # List branches
+    echo "Available branches to merge:"
+    git branch --all | sed 's/remotes\/origin\///' | sed 's/\* //'
+
+    # Autocomplete
+    read -e -p "Enter the branch you want to merge: " MERGE_BRANCH
+
+    # Validate branch
+    if ! git show-ref --verify --quiet "refs/heads/$MERGE_BRANCH"; then
+        if ! git show-ref --verify --quiet "refs/remotes/origin/$MERGE_BRANCH"; then
+            echo "Branch '$MERGE_BRANCH' does not exist. Exiting."
+            exit 1
+        else
+            MERGE_BRANCH="origin/$MERGE_BRANCH"
+        fi
+    fi
+
+    echo "Merging $MERGE_BRANCH into $MAIN_DEV_BRANCH..."
+    set +e
+    git merge "$MERGE_BRANCH"
+    MERGE_STATUS=$?
+    set -e
+
+    if [ $MERGE_STATUS -ne 0 ]; then
+        echo -e "\n⚠️ Merge conflicts detected. Resolve manually, then press Enter to continue..."
+        read
+        echo "$SUDO_PASSWORD" | $SUDO_PREFIX git add . || { echo "Git add failed"; exit 1; }
+        git_commit "Merged $MERGE_BRANCH into $MAIN_DEV_BRANCH" || { echo "Git commit failed"; exit 1; }
+    else
+        git_commit "Merged $MERGE_BRANCH into $MAIN_DEV_BRANCH" || { echo "Git commit failed"; exit 1; }
+    fi
+
+    git_push
+
+    echo "Switching back to feature branch '$FEATURE_BRANCH'..."
+    echo "$SUDO_PASSWORD" | $SUDO_PREFIX git checkout "$FEATURE_BRANCH" || { echo "Checkout back to feature branch failed"; exit 1; }
+
+    echo "Merge completed successfully!"
+}
+
+# ===================== MAIN SCRIPT =====================
+if [[ "$1" == "--help" ]]; then
+    show_help
+elif [[ "$1" == "config" ]]; then
+    case "$2" in
+        set-username) update_env GIT_USERNAME "$3" ;;
+        set-token) update_env GIT_PASSWORD "$3" ;;
+        set-main-branch) update_env MAIN_DEV_BRANCH "$3" ;;
+        *) echo "Invalid config command. Use --help for instructions." ; exit 1 ;;
+    esac
+fi
+
+# Validate env vars
+for VAR in "${CONFIG_VARS[@]}"; do
+    if [ -z "${!VAR}" ]; then
+        echo "Environment variable $VAR is not set. Use 'githelper --help' for instructions."
+        exit 1
+    fi
+done
+
+echo "=== Git Helper Automation ==="
+need_sudo
+
+echo "Select workflow:"
+echo "1) Normal add/commit/push"
+echo "2) Merge current branch to main-dev branch (interactive)"
+read -p "Enter choice (1 or 2): " WORKFLOW
+
+if [[ "$WORKFLOW" == "1" ]]; then
+    read -p "Enter files to add (comma-separated) or 'all' for all files: " FILES
+    read -p "Enter commit message: " MESSAGE
+    read -p "Do you want to push? (y/n): " PUSH
+    git_add "$FILES"
+    git_commit "$MESSAGE"
+    if [[ "$PUSH" == "y" ]]; then
+        git_push
+    fi
+elif [[ "$WORKFLOW" == "2" ]]; then
+    merge_to_main_dev
+else
+    echo "Invalid choice. Exiting."
+    exit 1
+fi
+
+echo "✅ Git commands completed successfully."
+
